@@ -1,0 +1,414 @@
+openapi: 3.0.3
+info:
+  title: OneSify Opportunity Service
+  version: 1.0.0
+  description: |
+    Shared Oracle Sales Cloud (OSC) opportunity service for OneSify products (CCD now, more later).
+
+    **Flow per request (productCode + reqId)**
+    - `POST /opportunity/create` -> stage 1 opportunity (contact + owner), then stage 2 sales order "In Progress".
+    - `POST /opportunity/order-placed` -> stages 3-7: sales order "Proposal Approved", opportunity "Proposal Generated",
+      "PO Received", signed document attached, sales order "Order To ERP".
+
+    Create / order-placed / retry answer **202** straight away; the work runs in the background. Results come back through
+    the product's callback URL (events `opportunity.created`, `salesOrder.created`, `flow.completed`, `failed`, `dropped`)
+    and through `GET /opportunity/{productCode}/{reqId}`.
+
+    **Auth:** every `/opportunity` call needs the `x-api-key` header. A key belongs to one product and can only act on it (403 otherwise).
+# servers is set at startup from BASE_PATH (app.js)
+tags:
+  - name: opportunity
+    description: Opportunity flow (stages 1-7)
+  - name: reconcile
+    description: Manual fixes - retry, save ids that exist in Oracle
+  - name: drop
+    description: Drop stale opportunities
+  - name: info
+    description: Health and configuration
+security:
+  - apiKey: []
+paths:
+  /health:
+    get:
+      tags: [info]
+      summary: Health check (no API key)
+      security: []
+      responses:
+        "200":
+          description: Service is up
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Message"
+              example: { status: Success, message: ok }
+
+  /opportunity/products:
+    get:
+      tags: [info]
+      summary: Products configured in this service
+      responses:
+        "200":
+          description: Product list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: Success }
+                  data: { type: array, items: { type: object } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /opportunity/create:
+    post:
+      tags: [opportunity]
+      summary: Create the opportunity (stage 1) and sales order (stage 2) in the background
+      description: |
+        Validates the body (400 before any Oracle call), stores the request and answers 202. Stage 1 runs with retries
+        (`OPPORTUNITY_RETRY_ATTEMPTS`); an existing opportunity with the same Name is looked up in Oracle first, so a
+        request is never created twice. Sending the same reqId again after success returns the saved opportunity.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRequest"
+      responses:
+        "202":
+          description: Accepted, running in the background
+          content:
+            application/json:
+              example:
+                status: Success
+                message: Opportunity creation started
+                data: { productCode: CCD, reqId: "20000" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /opportunity/order-placed:
+    post:
+      tags: [opportunity]
+      summary: Order placed - run stages 3-7
+      description: |
+        Saves `orderPlaced` and the signed document, then runs stages 3-7 (after stage 2 when it is still missing).
+        If the opportunity does not exist yet, the stages run once it is created. Sending it again resumes from the
+        first missing stage. The signed document must be a PDF (max 15 MB), sent as Base64 or as a URL on a host in
+        `ALLOWED_DOCUMENT_HOSTS`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OrderPlacedRequest"
+      responses:
+        "202":
+          description: Saved; stages started (or waiting for the opportunity)
+          content:
+            application/json:
+              example:
+                status: Success
+                message: Order placed saved; stages 3-7 started
+                data: { productCode: CCD, reqId: "20000", started: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413":
+          description: Attachment larger than 15 MB
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /opportunity/{productCode}/{reqId}:
+    get:
+      tags: [opportunity]
+      summary: Ids and status of every stage for one request
+      parameters:
+        - $ref: "#/components/parameters/productCode"
+        - name: reqId
+          in: path
+          required: true
+          schema: { type: string, example: "20000" }
+      responses:
+        "200":
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: Success }
+                  data: { $ref: "#/components/schemas/Status" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /opportunity/retry:
+    post:
+      tags: [reconcile]
+      summary: Run again whatever is missing
+      description: Stage 1 when no opportunity exists yet, otherwise stages 2-7. Use after a failure mail once the cause is fixed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Target" }
+      responses:
+        "202":
+          description: Retry started
+          content:
+            application/json:
+              example: { status: Success, message: "Retry started (stages 2-7)" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /opportunity/save:
+    post:
+      tags: [reconcile]
+      summary: Save ids that exist in Oracle but were not saved
+      description: |
+        For `OPPORTUNITY_NOT_SAVED` / `OPPORTUNITY_OUTCOME_UNKNOWN` and similar. Never replaces a different
+        opportunityId or orderHeaderId already stored (409).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SaveRequest" }
+      responses:
+        "200":
+          description: Saved or updated
+          content:
+            application/json:
+              example: { status: Success, message: Opportunity saved }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /opportunity/drop:
+    post:
+      tags: [drop]
+      summary: Drop one opportunity (cancel the sales order, opportunity DROPPED)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/Target"
+                - type: object
+                  properties:
+                    requestStatus:
+                      type: string
+                      description: The product's current request status (e.g. Draft, Awaiting Signature); used to skip requests that went ahead
+                      example: Draft
+      responses:
+        "200":
+          description: Dropped or already dropped
+          content:
+            application/json:
+              example:
+                status: Success
+                message: Quote cancelled and opportunity dropped
+                data: { reqId: "20000", result: dropped, quoteCancelled: true, opportunityDropped: true }
+        "409":
+          description: Skipped (not eligible)
+          content:
+            application/json:
+              example: { status: Error, message: "Not dropped: order placed", data: { reqId: "20000", result: skipped, reason: order placed } }
+        "502":
+          description: Oracle call failed
+          content:
+            application/json:
+              example: { status: Error, message: "Drop failed at opportunity level: ...", data: { reqId: "20000", result: failed, step: opportunity } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /opportunity/drop-candidates/{productCode}:
+    get:
+      tags: [drop]
+      summary: Opportunities old enough to be dropped
+      parameters:
+        - $ref: "#/components/parameters/productCode"
+        - name: includeDropped
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Candidate list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: Success }
+                  data: { type: object }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: Product key from SERVICE_API_KEYS (e.g. the CCD key = OPPORTUNITY_SERVICE_KEY in crossconnect-domestic)
+  parameters:
+    productCode:
+      name: productCode
+      in: path
+      required: true
+      schema: { type: string, example: CCD }
+  schemas:
+    Message:
+      type: object
+      properties:
+        status: { type: string, example: Success }
+        message: { type: string }
+    Error:
+      type: object
+      properties:
+        status: { type: string, example: Error }
+        code: { type: string, example: OPPORTUNITY_IN_PROGRESS }
+        message: { type: string }
+    Target:
+      type: object
+      required: [productCode, reqId]
+      properties:
+        productCode: { type: string, example: CCD }
+        reqId:
+          type: string
+          description: Letters, digits, - or _, max 64
+          example: "20000"
+    CreateRequest:
+      allOf:
+        - $ref: "#/components/schemas/Target"
+        - type: object
+          required: [customer, contact, lines, requestCreatedDate]
+          properties:
+            customer:
+              type: object
+              required: [oscPartyNo, oscPartyId, ebsAccountNo]
+              properties:
+                oscPartyNo: { type: string, example: "123456" }
+                oscPartyId: { type: string, example: "300000123456789" }
+                ebsAccountNo: { type: string, example: "1000123" }
+                companyName: { type: string, example: Example Pvt Ltd }
+            contact:
+              type: object
+              required: [firstName, email]
+              properties:
+                firstName: { type: string, example: Asha }
+                lastName: { type: string, example: Kumar }
+                mobile: { type: string, example: "9876543210" }
+                email: { type: string, format: email, example: asha@example.com }
+            lines:
+              type: array
+              description: One line per product group; lines with quantity 0 are skipped
+              items:
+                type: object
+                required: [productGroup, quantity, totalArc, totalOtc]
+                properties:
+                  productGroup:
+                    type: string
+                    description: Must be configured for the product (CCD - Fiber, Ethernet, Zero Manhole)
+                    example: Fiber
+                  quantity: { type: integer, example: 2 }
+                  totalArc: { type: number, description: ARC total (rate x quantity), example: 24000 }
+                  totalOtc: { type: number, description: OTC total (rate x quantity), example: 5000 }
+            contractPeriod:
+              type: string
+              description: '"1 Year", "2 Years", "6 Months" - or send contractYears'
+              example: 1 Year
+            contractYears: { type: number, example: 1 }
+            requestCreatedDate:
+              type: string
+              format: date-time
+              description: Opportunity EffectiveDate
+              example: "2026-11-30T10:00:00.000Z"
+    OrderPlacedRequest:
+      allOf:
+        - $ref: "#/components/schemas/Target"
+        - type: object
+          properties:
+            attachment:
+              type: object
+              description: Signed document (PDF). Send base64 or url, not both.
+              properties:
+                base64: { type: string, description: Base64 PDF, max 15 MB }
+                url: { type: string, format: uri, description: Download URL on an allowed host }
+    SaveRequest:
+      allOf:
+        - $ref: "#/components/schemas/Target"
+        - type: object
+          required: [opportunityId, opportunityNumber]
+          properties:
+            opportunityId: { type: string, example: "300000987654321" }
+            opportunityNumber: { type: string, example: "1234567" }
+            orderHeaderId: { type: string, description: Sales order created in Oracle but not saved }
+            attachmentDocumentId: { type: string, description: Signed document already attached in Oracle }
+            retryAttachment: { type: boolean, description: Not attached in Oracle - allow the upload again }
+            KeyContactId: { type: string }
+            OwnerResourcePartyId: { type: string }
+    Status:
+      type: object
+      properties:
+        productCode: { type: string }
+        reqId: { type: string }
+        opportunityId: { type: string }
+        opportunityNumber: { type: string }
+        KeyContactId: { type: string }
+        orderHeaderId: { type: string }
+        opportunityStatus: { type: string, nullable: true, example: CREATED }
+        salesOrderStatus: { type: string, nullable: true }
+        orderPlaced: { type: boolean }
+        approvalStatus: { type: string, nullable: true }
+        proposalSubmissionStatus: { type: string, nullable: true }
+        poReceivedStatus: { type: string, nullable: true }
+        attachmentStatus: { type: string, nullable: true }
+        attachmentDocumentId: { type: string, nullable: true }
+        orderToErpStatus: { type: string, nullable: true }
+        quoteCancelStatus: { type: string, nullable: true }
+        opportunityDropStatus: { type: string, nullable: true }
+        opportunityError:
+          type: object
+          nullable: true
+          properties:
+            api: { type: string }
+            message: { type: string }
+            date: { type: string }
+        flowRunning: { type: boolean }
+        createdDate: { type: string }
+        updatedDate: { type: string }
+  responses:
+    BadRequest:
+      description: Invalid request (missing / invalid field, unknown product)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unauthorized:
+      description: x-api-key missing or invalid
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { status: Error, code: UNAUTHORIZED, message: x-api-key header is required }
+    Forbidden:
+      description: The key belongs to another product
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { status: Error, code: FORBIDDEN, message: This API key is not allowed for product CCC }
+    NotFound:
+      description: No record for this productCode + reqId
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: A different id is already stored
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

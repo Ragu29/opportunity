@@ -1,5 +1,8 @@
 require("./services/envConfig");
+const path = require("path");
 const express = require("express");
+const swaggerUi = require("swagger-ui-express");
+const YAML = require("yamljs");
 const logger = require("./config/logger");
 const logContext = require("./services/logContext");
 const { clean, tagOf } = require("./services/util");
@@ -22,7 +25,11 @@ app.use((req, res, next) => {
   logContext.run({ reqId: tag }, () => next());
 });
 
-app.get(`${BASE_PATH}/health`, (req, res) => res.status(200).send({ status: "Success", message: "ok" }));
+// Swagger UI: <BASE_PATH>/docs (api.yaml; "Try it out" calls this service under BASE_PATH)
+const swaggerDoc = { ...YAML.load(path.join(__dirname, "api.yaml")), servers: [{ url: BASE_PATH }] };
+app.use(`${BASE_PATH}/docs`, swaggerUi.serve, swaggerUi.setup(swaggerDoc));
+
+app.get(`${BASE_PATH}/health`,(req, res) => res.status(200).send({ status: "Success", message: "ok" }));
 app.use(`${BASE_PATH}/opportunity`, require("./route/opportunity"));
 
 app.use((req, res) => res.status(404).send({ status: "Error", message: `Not found: ${req.method} ${req.originalUrl}` }));
