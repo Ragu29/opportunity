@@ -474,3 +474,77 @@ describe("process log per request", () => {
     assert.equal((await call("GET", "/logs/CCD/20000", undefined, null)).status, 401);
   });
 });
+
+describe("new APIs failing: failure mail, and the next API is not called", () => {
+  const orderPlaced = (extra = {}) =>
+    call("POST", "/order-placed", { productCode: "CCD", reqId: "20000", proposalDocument: PROPOSAL, attachment: { base64: PDF.toString("base64") }, po: PO, ...extra });
+
+  test("stage 5 proposal document: Oracle rejects it -> failure mail + failed callback; stages 6-8 not called", async () => {
+    await call("POST", "/create", createBody());
+    await flow.settled();
+    state.oracle.proposalAttachment = () => oracleError(400, { title: "Invalid attachment" });
+    await orderPlaced();
+    await flow.settled();
+    assert.equal(calls("proposalAttachment").length, 3, "retried like every stage, then given up");
+    assert.equal(calls("attachment").length, 0, "signed document not sent");
+    assert.equal(calls("poReceived").length, 0);
+    assert.equal(calls("orderToErp").length, 0);
+    assert.match(state.mails.at(-1).subject, /proposal document upload failed/);
+    assert.equal(events().at(-1), "failed");
+    assert.equal(state.callbacks.at(-1).body.stage, "proposalAttachment");
+  });
+
+  test("stage 5 proposal document: Oracle down -> retried, then failure mail; stages 6-8 not called", async () => {
+    await call("POST", "/create", createBody());
+    await flow.settled();
+    state.oracle.proposalAttachment = () => oracleError(503, "down");
+    state.oracle.findAttachment = () => oracleError(503, "down");
+    await orderPlaced();
+    await flow.settled();
+    assert.equal(calls("attachment").length, 0);
+    assert.equal(calls("poReceived").length, 0);
+    assert.equal(calls("orderToErp").length, 0);
+    assert.match(state.mails.at(-1).subject, /proposal document upload failed/);
+    assert.equal(events().at(-1), "failed");
+  });
+
+  test("stage 7 OrderTotal lookup in Oracle fails -> retried, failure mail; PO Received and Order To ERP not called", async () => {
+    await call("POST", "/create", createBody());
+    await flow.settled();
+    delete record().salesOrderPayload;
+    state.oracle.getSalesOrderTotal = () => oracleError(500, "server error");
+    await orderPlaced();
+    await flow.settled();
+    assert.equal(calls("getSalesOrderTotal").length, 3, "retried (OPPORTUNITY_RETRY_ATTEMPTS=3 in tests)");
+    assert.equal(calls("poReceived").length, 0, "PO Received not sent");
+    assert.equal(calls("orderToErp").length, 0, "Order To ERP not sent");
+    assert.match(state.mails.at(-1).subject, /PO received update failed/);
+    assert.equal(state.mails.filter((m) => /failed/.test(m.subject)).length, 1, "one failure mail");
+    assert.equal(events().at(-1), "failed");
+    assert.equal(state.callbacks.at(-1).body.stage, "poReceived");
+  });
+
+  test("stage 7 OrderTotal lookup returns no OrderTotal -> failure mail; PO Received not called", async () => {
+    await call("POST", "/create", createBody());
+    await flow.settled();
+    delete record().salesOrderPayload;
+    state.oracle.getSalesOrderTotal = () => ok({ OrderHeaderId: 300000888000111 });
+    await orderPlaced();
+    await flow.settled();
+    assert.equal(calls("poReceived").length, 0);
+    assert.equal(calls("orderToErp").length, 0);
+    assert.match(state.mails.at(-1).subject, /PO received update failed/);
+  });
+
+  test("stage 7 PO Received rejected by Oracle -> failure mail; Order To ERP not called", async () => {
+    await call("POST", "/create", createBody());
+    await flow.settled();
+    state.oracle.poReceived = () => oracleError(400, { title: "Invalid PO field" });
+    await orderPlaced();
+    await flow.settled();
+    assert.equal(calls("poReceived").length, 3, "retried, then given up");
+    assert.equal(calls("orderToErp").length, 0);
+    assert.match(state.mails.at(-1).subject, /PO received update failed/);
+    assert.equal(events().at(-1), "failed");
+  });
+});
