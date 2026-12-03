@@ -81,6 +81,10 @@ class FakeCollection {
     if (index >= 0) this.docs.splice(index, 1);
     return { deletedCount: index >= 0 ? 1 : 0 };
   }
+  async insertOne(doc) {
+    this.docs.push(structuredClone(doc));
+    return { acknowledged: true };
+  }
   async createIndex() {}
 }
 
@@ -97,12 +101,14 @@ const defaultOracle = () => ({
   approval: () => ok({ Status: "Proposal Approved" }),
   submission: () => ok({ SalesStageId: 300000677571123 }),
   poReceived: () => ok({ SalesStageId: 300000677571124 }),
+  proposalAttachment: () => ok({ AttachedDocumentId: 300000777000555 }),
   attachment: () => ok({ AttachedDocumentId: 300000777000999 }),
   orderToErp: () => ok({ Status: "Order To ERP" }),
   quoteCancel: () => ok({ Status: "Cancelled" }),
   opportunityDrop: () => ok({ StatusCode: "DROPPED" }),
   findOpportunity: () => ok({ items: [] }),
   findSalesOrder: () => ok({ items: [] }),
+  getSalesOrderTotal: () => ok({ OrderHeaderId: 300000888000111, OrderTotal: 2500 }),
   findAttachment: () => ok({ items: [] }),
   signedFile: () => ok(Buffer.from("%PDF-1.4 downloaded signed order")),
 });
@@ -112,11 +118,14 @@ const route = (config) => {
   const m = method.toLowerCase();
   if (url.includes("/AccountTeam")) return "accountTeam";
   if (url.includes("/contacts")) return "contact";
-  if (url.includes("/child/Attachment")) return m === "get" ? "findAttachment" : "attachment";
+  if (url.includes("/child/Attachment")) {
+    if (m === "get") return "findAttachment";
+    return data && data.Title === "Others" ? "proposalAttachment" : "attachment";
+  }
   if (url.includes("/signed-file/")) return "signedFile";
   if (url.includes("/salesOrders")) {
     if (m === "post") return "salesOrder";
-    if (m === "get") return "findSalesOrder";
+    if (m === "get") return url.includes("fields=OrderHeaderId,OrderTotal") ? "getSalesOrderTotal" : "findSalesOrder";
     return { "Proposal Approved": "approval", "Order To ERP": "orderToErp", Cancelled: "quoteCancel" }[data && data.Status];
   }
   if (url.includes("/opportunities")) {
@@ -128,7 +137,7 @@ const route = (config) => {
   return null;
 };
 
-const state = { oracle: null, oracleCalls: [], callbacks: [], mails: [], opportunities: null, documents: null };
+const state = { oracle: null, oracleCalls: [], callbacks: [], mails: [], opportunities: null, documents: null, logs: null };
 
 const reset = () => {
   Object.assign(process.env, {
@@ -150,7 +159,8 @@ const reset = () => {
   state.mails = [];
   state.opportunities = new FakeCollection([], ["productCode", "reqId"]);
   state.documents = new FakeCollection([], ["productCode", "reqId"]);
-  db.setCollections({ opportunities: state.opportunities, documents: state.documents });
+  state.logs = new FakeCollection();
+  db.setCollections({ opportunities: state.opportunities, documents: state.documents, logs: state.logs });
   store.resetIndexes();
 };
 
@@ -185,4 +195,11 @@ const createBody = (overrides = {}) => ({
   ...overrides,
 });
 
-module.exports = { logs, state, reset, calls, ok, oracleError, timeout, FakeCollection, PDF, createBody };
+// proposal document (Base64) a product sends with /opportunity/order-placed
+const PROPOSAL_PDF = Buffer.from("%PDF-1.4 proposal document");
+const PROPOSAL = { base64: PROPOSAL_PDF.toString("base64") };
+
+// PO details a product sends with /opportunity/order-placed
+const PO = { number: "2000", date: "2026-09-24", value: 2500 }; // value = OrderTotal of createBody (ARC 2000 + OTC 500)
+
+module.exports = { logs, state, reset, calls, ok, oracleError, timeout, FakeCollection, PDF, createBody, PO, PROPOSAL, PROPOSAL_PDF };

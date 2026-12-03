@@ -11,6 +11,7 @@ router.post("/retry", serviceAuth, controller.retry);
 router.post("/save", serviceAuth, controller.save);
 router.post("/drop", serviceAuth, controller.drop);
 router.get("/drop-candidates/:productCode", serviceAuth, controller.dropCandidates);
+router.get("/logs/:productCode/:reqId", serviceAuth, controller.logs);
 router.get("/:productCode/:reqId", serviceAuth, controller.status);
 
 module.exports = router;

@@ -48,6 +48,7 @@ describe("startup recovery (work a stopped process left unfinished)", () => {
       orderPlaced: true,
       approvalStatus: S.APPROVED,
       proposalSubmissionStatus: S.SUBMITTED,
+      proposalAttachmentStatus: S.UPLOADED,
       poReceivedStatus: S.RECEIVED,
       attachmentStatus: S.IN_PROGRESS,
       flowLockOwner: "12345-dead",
@@ -106,7 +107,7 @@ describe("CCD record copy rules (migrate-ccd.js / export-ccd.js)", () => {
   test("work nothing will start by itself is listed", () => {
     assert.match(pendingWork({}), /no opportunity yet/);
     assert.match(pendingWork({ opportunityId: "1", salesOrderStatus: S.UNKNOWN }), /sales order not created/);
-    assert.match(pendingWork({ opportunityId: "1", salesOrderStatus: S.CREATED, orderPlaced: true, attachmentStatus: S.UNKNOWN }), /stages 3-7/);
+    assert.match(pendingWork({ opportunityId: "1", salesOrderStatus: S.CREATED, orderPlaced: true, attachmentStatus: S.UNKNOWN }), /stages 3-8/);
     assert.equal(pendingWork({ opportunityId: "1", salesOrderStatus: S.CREATED }), null, "waiting for order placed: started by it");
     assert.equal(pendingWork({ opportunityId: "1", salesOrderStatus: S.CREATED, orderPlaced: true, orderToErpStatus: S.SENT_TO_ERP }), null);
     assert.equal(pendingWork({ opportunityId: "1", opportunityDropStatus: S.DROPPED }), null);

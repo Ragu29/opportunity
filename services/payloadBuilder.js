@@ -47,8 +47,9 @@ const amount = (value, label, group) => {
 };
 
 // one revenue line per request line { productGroup, quantity, totalArc, totalOtc } (totals already rate x quantity)
-// UnitPrice = (ARC + OTC) / Quantity (Oracle values the line as UnitPrice x Quantity, which must equal the sales order
-// value), TCV_c = OTC + ARC x contract years
+// UnitPrice = ARC + OTC of the line (line totals for all its links), TCV_c = OTC + ARC x contract years,
+// Quantity always 1 (one revenue line per product group carries the whole line value; the request quantity only
+// decides whether the line is sent - quantity 0 is skipped)
 const buildChildRevenue = (product, lines, contract) => {
   const years = contractYears(contract);
   const childRevenue = [];
@@ -67,9 +68,9 @@ const buildChildRevenue = (product, lines, contract) => {
     const otc = amount(line.totalOtc, "totalOtc", group);
     childRevenue.push({
       ProdGroupId: prodGroupId,
-      UnitPrice: round2((arc + otc) / quantity),
+      UnitPrice: round2(arc + otc),
       TCV_c: round2(otc + arc * years),
-      Quantity: quantity,
+      Quantity: 1,
     });
   }
   if (!childRevenue.length) {
@@ -135,8 +136,8 @@ const SALES_ORDER_VERSION = 1;
 
 const quoteValidityDate = (product, inProgressDate) => moment(inProgressDate).add(product.quoteValidityDays, "days").format("YYYY-MM-DD");
 
-// one sales order line per opportunity revenue line, same value as the opportunity: Amount = UnitPrice,
-// OrderTotal = sum of Amount x Quantity, QuoteTCV_c = sum of TCV_c, so the CPQ quote value equals the opportunity value
+// one sales order line per opportunity revenue line: Amount = UnitPrice (ARC + OTC of the line),
+// OrderTotal = sum of Amount (ARC + OTC of the request, = POValue_c), QuoteTCV_c = sum of TCV_c
 const buildSalesOrderPayload = (product, { reqId, opportunityId, soldCustomerPartyId, childRevenue, inProgressDate }) => {
   requireIds("Sales order payload", { reqId, opportunityId, soldCustomerPartyId });
   if (!Array.isArray(childRevenue) || !childRevenue.length) {
@@ -151,7 +152,7 @@ const buildSalesOrderPayload = (product, { reqId, opportunityId, soldCustomerPar
     OptyId: optyId,
     InventoryOrgId: line.ProdGroupId,
     ProdGroupId_c: line.ProdGroupId,
-    Quantity: line.Quantity,
+    Quantity: line.Quantity, // 1, from the revenue line
     Amount: line.UnitPrice,
     ExternalOrderLineNumber: index + 1,
     CurrencyCode: product.currency,
@@ -170,7 +171,7 @@ const buildSalesOrderPayload = (product, { reqId, opportunityId, soldCustomerPar
     CurrencyCode: product.currency,
     Name: opportunityName(product, reqId),
     OptyId: optyId,
-    OrderTotal: round2(lines.reduce((sum, l) => sum + l.Amount * l.Quantity, 0)),
+    OrderTotal: round2(lines.reduce((sum, l) => sum + l.Amount, 0)),
     QuoteTCV_c: round2(lines.reduce((sum, l) => sum + l.TCV_c, 0)),
     SoldCustomerPartyId: partyId,
     XXSF_QuoteNumber_c: clean(reqId),
@@ -207,35 +208,79 @@ const buildProposalSubmittedPayload = (product, date) => {
   };
 };
 
-// ---------- stage 5: PO received (same PATCH) ----------
-const buildPoReceivedPayload = (product, { proposalSubmissionDate, date }) => {
-  const submitted = clean(proposalSubmissionDate);
-  if (!submitted) {
-    throw httpError(400, "PO received payload: proposal submission date is required");
+// ---------- stage 7: PO received (same PATCH), after the signed document is attached ----------
+// { contractYears: 2 } -> "2 Years", { contractPeriod: "1 Year" } -> "1 Year" (as the product sent it)
+const contractPeriodText = (contract = {}) => {
+  if (clean(contract.contractPeriod)) return clean(contract.contractPeriod);
+  const years = contractYears(contract);
+  return `${years} ${years === 1 ? "Year" : "Years"}`;
+};
+
+// PO details sent with /order-placed: { number, date: "YYYY-MM-DD", value?, contractPeriod? } -> normalized
+// (400 on anything invalid). The product reads them from its own quote when the order is placed.
+const parsePoDetails = (po) => {
+  if (!po || typeof po !== "object") throw httpError(400, "po must be an object { number, date, value?, contractPeriod? }");
+  const number = clean(po.number);
+  if (!number) throw httpError(400, "po.number is required");
+  const date = clean(po.date);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !moment(date, "YYYY-MM-DD", true).isValid()) {
+    throw httpError(400, `po.date must be YYYY-MM-DD: ${po.date}`);
   }
+  const parsed = { number, date };
+  if (clean(po.value) !== "") {
+    const value = Number(po.value);
+    if (!Number.isFinite(value) || value < 0) throw httpError(400, `Invalid po.value: ${po.value}`);
+    parsed.value = round2(value);
+  }
+  if (clean(po.contractPeriod)) {
+    contractYears({ contractPeriod: po.contractPeriod }); // "1 Year", "2 Years", "6 Months" - 400 otherwise
+    parsed.contractPeriod = clean(po.contractPeriod);
+  }
+  return parsed;
+};
+
+// ARC + OTC of the request: sum of totalArc + totalOtc over its lines (lines with quantity 0 are not on the opportunity)
+const arcPlusOtc = (lines) =>
+  round2(
+    (lines || [])
+      .filter((line) => line && Number(line.quantity) > 0)
+      .reduce((sum, line) => sum + Number(line.totalArc || 0) + Number(line.totalOtc || 0), 0)
+  );
+
+// PO value / contract period: the ones sent with /order-placed (the product's quote at order time), else ARC + OTC
+// and the contract period of the /create request
+const buildPoReceivedPayload = (product, { po, contract, lines }) => {
+  if (!po || !clean(po.number) || !clean(po.date)) {
+    throw httpError(400, "PO received payload: PO number and date are required (send po with /order-placed)");
+  }
+  const value = po.value !== undefined ? po.value : arcPlusOtc(lines);
   return {
-    XXSF_ProposalSubmissionDate_c: submitted,
+    PONumber_c: clean(po.number),
+    PODate_c: clean(po.date),
+    POValue_c: String(value),
+    ContractPeriod_c: clean(po.contractPeriod) || contractPeriodText(contract),
+    AttachmentType_c: product.po.attachmentType,
     SalesStageId: product.stages.poReceived,
-    EffectiveDate: moment(date).format("YYYY-MM-DD"),
   };
 };
 
-// ---------- stage 6: signed document as opportunity attachment ----------
+// ---------- stages 5 + 6: proposal document / signed document as opportunity attachment (same API) ----------
+// spec = product.proposalDocument (stage 5, Title "Others") or product.attachment (stage 6, signed order)
 const ATTACHMENT_CONTENT_TYPE = "application/pdf";
-const attachmentFileName = (product, reqId) => `${product.attachment.filePrefix}${clean(reqId)}.pdf`;
+const attachmentFileName = (product, reqId, spec = product.attachment) => `${spec.filePrefix}${clean(reqId)}.pdf`;
 const isPdf = (buffer) => Buffer.isBuffer(buffer) && buffer.length > 4 && buffer.subarray(0, 4).toString() === "%PDF";
 
-const buildAttachmentPayload = (product, { reqId, document }) => {
+const buildAttachmentPayload = (product, { reqId, document, spec = product.attachment }) => {
   if (!clean(reqId)) {
     throw httpError(400, "Attachment payload: reqId is required");
   }
   if (!isPdf(document)) {
-    throw httpError(400, `Attachment payload: signed document for reqId ${clean(reqId)} is not a PDF`);
+    throw httpError(400, `Attachment payload: document ${attachmentFileName(product, reqId, spec)} is not a PDF`);
   }
   return {
-    FileName: attachmentFileName(product, reqId),
+    FileName: attachmentFileName(product, reqId, spec),
     UploadedFileContentType: ATTACHMENT_CONTENT_TYPE,
-    Title: product.attachment.title,
+    Title: spec.title,
     FileContents: document.toString("base64"),
   };
 };
@@ -271,6 +316,9 @@ module.exports = {
   buildOrderToErpPayload,
   OPPORTUNITY_FIELDS,
   buildProposalSubmittedPayload,
+  contractPeriodText,
+  arcPlusOtc,
+  parsePoDetails,
   buildPoReceivedPayload,
   ATTACHMENT_CONTENT_TYPE,
   attachmentFileName,

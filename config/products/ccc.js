@@ -28,7 +28,9 @@ module.exports = {
   quoteValidityDays: 30,
 
   contact: { type: "Partner", countryCode: "91" },
+  proposalDocument: { title: "Others", filePrefix: "CCC-PR-" },
   attachment: { title: "PO Document", filePrefix: "CCC-SO-" },
+  po: { attachmentType: "PO" },
   drop: { afterDays: 90, reason: "CUSTOMER_NOT_READY" },
 
   mail: { subjectPrefix: "CrossConnect Corp", recipientsEnv: "MAIL_RECIPIENTS_CCC" },

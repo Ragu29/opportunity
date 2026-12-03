@@ -15,10 +15,11 @@ const { withRetry, retryDb, retryAttempts, retryDelayMs, NOT_RETRIED } = require
 // Opportunity flow for one request of one product (record key: productCode + reqId)
 //   stage 1   AccountTeam owner -> contact (KeyContactId) -> opportunity            (POST /opportunity/create)
 //   stage 2   sales order "In Progress"                                             (right after stage 1)
-//   stage 3-7 Proposal Approved -> proposal submitted -> PO received -> signed document -> Order To ERP
+//   stage 3-8 Proposal Approved -> proposal submitted -> proposal document -> signed document -> PO received (PO details)
+//             -> Order To ERP
 //             (only once the product reports the order placed: POST /opportunity/order-placed)
 // Every Oracle create is locked (IN_PROGRESS / UNKNOWN / CREATED) so a retry never creates a second record; an unknown
-// outcome is looked up in Oracle before posting again. Stages 2-7 of a request run under a MongoDB lease lock
+// outcome is looked up in Oracle before posting again. Stages 2-8 of a request run under a MongoDB lease lock
 // (flowLockUntil / flowLockOwner), so only one run is active per request even with several instances (pm2 cluster).
 
 // ---------- request data sent by the product ----------
@@ -321,7 +322,7 @@ const finishCreate = (product, reqId) =>
     .then((collection) => collection.updateOne(store.keyOf(product, reqId), { $unset: { createPending: "" } }))
     .catch((err) => logger.error(`create_opportunity -- ${tagOf(product.productCode, reqId)} -- clearing createPending failed: ${err.message}`));
 
-// stage 1 with retries, then stages 2-7; one failure mail after the last attempt
+// stage 1 with retries, then stages 2-8; one failure mail after the last attempt
 const processOpportunity = async (product, reqId) => {
   const tag = tagOf(product.productCode, reqId);
   const attempts = retryAttempts();
@@ -469,7 +470,7 @@ const createSalesOrder = async (collection, product, doc) => {
   return { ...created, createdNow: true };
 };
 
-// ---------- stages 3-7 ----------
+// ---------- stages 3-8 ----------
 
 const keyFilter = (doc, extra) => ({ productCode: doc.productCode, reqId: doc.reqId, ...extra });
 const mustMatch = (saved) => {
@@ -504,16 +505,39 @@ const submitProposal = async (collection, product, doc) => {
   }));
 };
 
-// stage 5: opportunity "PO received"
+// OrderTotal of the sales order (Quote In Progress): the payload this service created it with, else Oracle's value
+const salesOrderTotal = async (doc, tag) => {
+  const saved = doc.salesOrderPayload && Number(doc.salesOrderPayload.OrderTotal);
+  if (Number.isFinite(saved)) return { total: saved, source: "sales order payload sent in stage 2" };
+  if (!validId(doc.orderHeaderId)) throw httpError(400, `No orderHeaderId saved for ${tag}`);
+  return { total: await osc.getSalesOrderTotal(doc.orderHeaderId, tag), source: `Oracle sales order ${doc.orderHeaderId}` };
+};
+const sameAmount = (a, b) => Math.abs(Number(a) - Number(b)) < 0.005;
+
+// stage 7: opportunity "PO received" with the PO details (number / date / value from /order-placed, contract period
+// from the create request), after the signed document is attached. Not sent when the PO value differs from the sales
+// order OrderTotal: PO_VALUE_MISMATCH (no retry, failure mail + failed callback)
 const receivePo = async (collection, product, doc) => {
   if (doc.poReceivedStatus === S.RECEIVED) return;
   const tag = tagOf(doc.productCode, doc.reqId);
-  if (doc.proposalSubmissionStatus !== S.SUBMITTED) throw httpError(400, `Proposal not submitted yet for ${tag}`);
+  if (doc.attachmentStatus !== S.UPLOADED) throw httpError(400, `PO document not attached yet for ${tag}`);
   if (!validId(doc.opportunityNumber)) throw httpError(400, `No opportunityNumber saved for ${tag}`);
+  if (!doc.request) throw httpError(400, `No request data saved for ${tag} (contract period)`);
   const payload = P.buildPoReceivedPayload(product, {
-    proposalSubmissionDate: (doc.proposalSubmissionPayload && doc.proposalSubmissionPayload.XXSF_ProposalSubmissionDate_c) || doc.proposalSubmittedDate,
-    date: new Date(),
+    po: doc.poDetails,
+    contract: doc.request.contract,
+    lines: doc.request.lines,
   });
+  const { total, source } = await salesOrderTotal(doc, tag);
+  if (!sameAmount(payload.POValue_c, total)) {
+    logger.error(`po_received -- ${tag} -- STOPPED: PO value ${payload.POValue_c} does not match OrderTotal ${total} (${source}); PO Received not sent to Oracle`);
+    throw httpError(
+      422,
+      `PO value ${payload.POValue_c} does not match the sales order (Quote In Progress) OrderTotal ${total}. PO Received was not sent to Oracle CRM. Correct the quote value, then send /opportunity/order-placed again.`,
+      { code: "PO_VALUE_MISMATCH", poValue: payload.POValue_c, orderTotal: total }
+    );
+  }
+  logger.info(`po_received -- ${tag} -- PO value ${payload.POValue_c} matches OrderTotal ${total} (${source})`);
   const data = await callOracle("patch", osc.opportunityPath(doc.opportunityNumber), payload, { label: "po_received", tag });
   if (data && typeof data === "object" && data.SalesStageId !== undefined && String(data.SalesStageId) !== String(product.stages.poReceived)) {
     throw httpError(502, `Opportunity PO received update returned SalesStageId: ${data.SalesStageId}`);
@@ -523,102 +547,143 @@ const receivePo = async (collection, product, doc) => {
   }));
 };
 
-const attachmentBlocked = (doc) => {
-  const unknown = doc.attachmentStatus === S.UNKNOWN;
+// stages 5 + 6: documents attached to the opportunity with the same Oracle API (POST .../child/Attachment).
+// Each kind has its own record fields (<prefix>Status, <prefix>Payload, ...) and runs only after the stage before it.
+const UPLOADS = {
+  // stage 5: proposal document (Title "Others"), after Proposal Generated
+  proposal: {
+    prefix: "proposalAttachment",
+    label: "proposal document",
+    stage: "upload_proposal_document",
+    spec: (product) => product.proposalDocument,
+    code: "PROPOSAL_ATTACHMENT",
+    ready: (doc) => doc.proposalSubmissionStatus === S.SUBMITTED,
+    notReady: "Proposal not submitted yet",
+  },
+  // stage 6: signed order (PO document), after the proposal document
+  signed: {
+    prefix: "attachment",
+    label: "signed document",
+    stage: "upload_signed_document",
+    spec: (product) => product.attachment,
+    code: "ATTACHMENT",
+    ready: (doc) => doc.proposalAttachmentStatus === S.UPLOADED,
+    notReady: "Proposal document not attached yet",
+  },
+};
+const uploadFields = (prefix) => ({
+  status: `${prefix}Status`,
+  attempted: `${prefix}AttemptedDate`,
+  payload: `${prefix}Payload`,
+  size: `${prefix}FileSize`,
+  date: `${prefix}Date`,
+  documentId: `${prefix}DocumentId`,
+  reconciled: `${prefix}Reconciled`,
+});
+
+const attachmentBlocked = (doc, kind) => {
+  const f = uploadFields(kind.prefix);
+  const unknown = doc[f.status] === S.UNKNOWN;
   return httpError(
     409,
     unknown
-      ? `Previous signed document upload for ${tagOf(doc.productCode, doc.reqId)} did not complete and may already be attached in Oracle CRM (opportunity ${doc.opportunityNumber}).`
-      : `Signed document upload for ${tagOf(doc.productCode, doc.reqId)} is already in progress or awaiting reconciliation.`,
-    { code: unknown ? "ATTACHMENT_OUTCOME_UNKNOWN" : "ATTACHMENT_IN_PROGRESS" }
+      ? `Previous ${kind.label} upload for ${tagOf(doc.productCode, doc.reqId)} did not complete and may already be attached in Oracle CRM (opportunity ${doc.opportunityNumber}).`
+      : `${kind.label} upload for ${tagOf(doc.productCode, doc.reqId)} is already in progress or awaiting reconciliation.`,
+    { code: unknown ? `${kind.code}_OUTCOME_UNKNOWN` : `${kind.code}_IN_PROGRESS` }
   );
 };
 
-// stage 6: signed document (Base64) as opportunity attachment; a POST adds a new attachment each time, so it is locked
-const uploadSignedDocument = async (collection, product, doc) => {
+// a POST adds a new attachment each time, so each upload is locked (IN_PROGRESS / UNKNOWN / UPLOADED) and, after an
+// unknown outcome, looked up among the opportunity attachments (by FileName) before posting again
+const uploadDocument = async (collection, product, doc, kindName) => {
+  const kind = UPLOADS[kindName];
+  const f = uploadFields(kind.prefix);
+  const spec = kind.spec(product);
   const tag = tagOf(doc.productCode, doc.reqId);
-  const log = `upload_signed_document -- ${tag} -- opportunityNumber: ${doc.opportunityNumber || "-"}`;
-  if (doc.attachmentStatus === S.UPLOADED) return;
-  if (doc.attachmentStatus === S.IN_PROGRESS) throw attachmentBlocked(doc);
-  if (doc.poReceivedStatus !== S.RECEIVED) throw httpError(400, `PO not received yet for ${tag}`);
+  const log = `${kind.stage} -- ${tag} -- opportunityNumber: ${doc.opportunityNumber || "-"}`;
+  if (doc[f.status] === S.UPLOADED) return;
+  if (doc[f.status] === S.IN_PROGRESS) throw attachmentBlocked(doc, kind);
+  if (!kind.ready(doc)) throw httpError(400, `${kind.notReady} for ${tag}`);
   if (!validId(doc.opportunityNumber)) throw httpError(400, `No opportunityNumber saved for ${tag}`);
   const url = osc.attachmentUrl(doc.opportunityNumber);
   const record = keyFilter(doc, { opportunityNumber: doc.opportunityNumber });
-  const fileName = P.attachmentFileName(product, doc.reqId);
-  if (doc.attachmentStatus === S.UNKNOWN) {
-    logger.info(`${log} -- attachmentStatus ${S.UNKNOWN}: looking for ${fileName} among the opportunity attachments before posting again`);
+  const fileName = P.attachmentFileName(product, doc.reqId, spec);
+  if (doc[f.status] === S.UNKNOWN) {
+    logger.info(`${log} -- ${f.status} ${S.UNKNOWN}: looking for ${fileName} among the opportunity attachments before posting again`);
     let found;
     try {
       found = await osc.findAttachmentInOracle(url, fileName, tag);
     } catch (e) {
-      throw httpError(502, `PO document outcome still unknown, Oracle lookup failed: ${e.message}`, {
-        code: e.code === "LOOKUP_AMBIGUOUS" ? e.code : "ATTACHMENT_OUTCOME_UNKNOWN",
+      throw httpError(502, `${kind.label} outcome still unknown, Oracle lookup failed: ${e.message}`, {
+        code: e.code === "LOOKUP_AMBIGUOUS" ? e.code : `${kind.code}_OUTCOME_UNKNOWN`,
       });
     }
     if (found) {
-      await retryDb("upload_signed_document", tag, async () => {
+      await retryDb(kind.stage, tag, async () => {
         const set = {
-          attachmentStatus: S.UPLOADED,
-          attachmentPayload: { FileName: fileName, UploadedFileContentType: P.ATTACHMENT_CONTENT_TYPE, Title: product.attachment.title },
-          attachmentReconciled: `oracle lookup ${now()}`,
-          attachmentDate: now(),
+          [f.status]: S.UPLOADED,
+          [f.payload]: { FileName: fileName, UploadedFileContentType: P.ATTACHMENT_CONTENT_TYPE, Title: spec.title },
+          [f.reconciled]: `oracle lookup ${now()}`,
+          [f.date]: now(),
           updatedDate: now(),
         };
-        if (found.attachmentDocumentId) set.attachmentDocumentId = found.attachmentDocumentId;
-        mustMatch(await collection.updateOne(record, { $set: set, $unset: { attachmentAttemptedDate: "" } }));
+        if (found.attachmentDocumentId) set[f.documentId] = found.attachmentDocumentId;
+        mustMatch(await collection.updateOne(record, { $set: set, $unset: { [f.attempted]: "" } }));
       });
-      await documents.removeStoredDocument(doc).catch(() => {});
+      await documents.removeStoredDocument(doc, kindName).catch(() => {});
       return;
     }
-    await collection.updateOne({ ...record, attachmentStatus: S.UNKNOWN }, { $unset: { attachmentStatus: "", attachmentAttemptedDate: "" }, $set: { updatedDate: now() } });
+    await collection.updateOne({ ...record, [f.status]: S.UNKNOWN }, { $unset: { [f.status]: "", [f.attempted]: "" }, $set: { updatedDate: now() } });
   }
-  const document = await documents.getSignedDocument(doc, tag);
-  const payload = P.buildAttachmentPayload(product, { reqId: doc.reqId, document });
+  const document = await documents.getDocument(doc, tag, kindName);
+  const payload = P.buildAttachmentPayload(product, { reqId: doc.reqId, document, spec });
   const { FileContents, ...payloadInfo } = payload; // the Base64 file is not stored on the record
 
   const time = now();
   const lock = await collection.updateOne(
-    { ...record, attachmentStatus: { $nin: [S.IN_PROGRESS, S.UNKNOWN, S.UPLOADED] } },
-    { $set: { attachmentStatus: S.IN_PROGRESS, attachmentAttemptedDate: time, updatedDate: time } }
+    { ...record, [f.status]: { $nin: [S.IN_PROGRESS, S.UNKNOWN, S.UPLOADED] } },
+    { $set: { [f.status]: S.IN_PROGRESS, [f.attempted]: time, updatedDate: time } }
   );
   if (lock.modifiedCount !== 1) {
     const current = (await collection.findOne(record)) || doc;
-    if (current.attachmentStatus === S.UPLOADED) return;
-    throw attachmentBlocked({ ...current, attachmentStatus: current.attachmentStatus || S.IN_PROGRESS });
+    if (current[f.status] === S.UPLOADED) return;
+    throw attachmentBlocked({ ...current, [f.status]: current[f.status] || S.IN_PROGRESS }, kind);
   }
   let data;
   try {
-    data = await callOracle("post", url, payload, { label: "upload_signed_document", tag });
+    data = await callOracle("post", url, payload, { label: kind.stage, tag });
   } catch (e) {
     const update = e.rejected
-      ? { $unset: { attachmentStatus: "", attachmentAttemptedDate: "" }, $set: { updatedDate: now() } }
-      : { $set: { attachmentStatus: S.UNKNOWN, updatedDate: now() } };
+      ? { $unset: { [f.status]: "", [f.attempted]: "" }, $set: { updatedDate: now() } }
+      : { $set: { [f.status]: S.UNKNOWN, updatedDate: now() } };
     await collection.updateOne(record, update).catch((err) => logger.error(`${log} -- lock update failed: ${err.message}`));
     if (e.rejected) throw e;
-    throw httpError(502, `${e.message} -- PO document outcome unknown; the next attempt checks the opportunity attachments before posting again`, { code: "ATTACHMENT_OUTCOME_UNKNOWN" });
+    throw httpError(502, `${e.message} -- ${kind.label} outcome unknown; the next attempt checks the opportunity attachments before posting again`, {
+      code: `${kind.code}_OUTCOME_UNKNOWN`,
+    });
   }
   const attachmentDocumentId = P.extractAttachment(data);
   logger.info(`${log} -- ${payload.FileName} attached in Oracle -- AttachedDocumentId: ${attachmentDocumentId || "-"}`);
   try {
-    const set = { attachmentStatus: S.UPLOADED, attachmentPayload: payloadInfo, attachmentFileSize: document.length, attachmentDate: now(), updatedDate: now() };
-    if (attachmentDocumentId) set.attachmentDocumentId = attachmentDocumentId;
-    await retryDb("upload_signed_document", tag, async () => {
-      mustMatch(await collection.updateOne(record, { $set: set, $unset: { attachmentAttemptedDate: "" } }));
+    const set = { [f.status]: S.UPLOADED, [f.payload]: payloadInfo, [f.size]: document.length, [f.date]: now(), updatedDate: now() };
+    if (attachmentDocumentId) set[f.documentId] = attachmentDocumentId;
+    await retryDb(kind.stage, tag, async () => {
+      mustMatch(await collection.updateOne(record, { $set: set, $unset: { [f.attempted]: "" } }));
     });
   } catch (e) {
     logger.error(`${log} -- RECONCILE: attached but save failed -- AttachedDocumentId: ${attachmentDocumentId || "-"} -- Error: ${e.message}`);
-    throw httpError(500, `Signed document was attached in Oracle CRM (AttachedDocumentId ${attachmentDocumentId || "-"}) but could not be saved. Reconcile via /opportunity/save; do not retry.`, {
-      code: "ATTACHMENT_NOT_SAVED",
+    throw httpError(500, `The ${kind.label} was attached in Oracle CRM (AttachedDocumentId ${attachmentDocumentId || "-"}) but could not be saved. Reconcile via /opportunity/save; do not retry.`, {
+      code: `${kind.code}_NOT_SAVED`,
     });
   }
-  await documents.removeStoredDocument(doc).catch((err) => logger.error(`${log} -- stored document cleanup failed: ${err.message}`));
+  await documents.removeStoredDocument(doc, kindName).catch((err) => logger.error(`${log} -- stored document cleanup failed: ${err.message}`));
 };
 
-// stage 7: sales order Status "Order To ERP"
+// stage 8: sales order Status "Order To ERP"
 const sendOrderToErp = async (collection, product, doc) => {
   if (doc.orderToErpStatus === S.SENT_TO_ERP) return;
   const tag = tagOf(doc.productCode, doc.reqId);
-  if (doc.attachmentStatus !== S.UPLOADED) throw httpError(400, `PO document not attached yet for ${tag}`);
+  if (doc.poReceivedStatus !== S.RECEIVED) throw httpError(400, `PO received not updated yet for ${tag}`);
   if (!validId(doc.orderHeaderId)) throw httpError(400, `No orderHeaderId saved for ${tag}`);
   const payload = P.buildOrderToErpPayload();
   const data = await callOracle("patch", osc.salesOrderPath(doc.orderHeaderId), payload, { label: "order_to_erp", tag });
@@ -640,7 +705,7 @@ const stageFailed = async (product, label, tag, outcome, stage, doc, rows) => {
   if (doc) await sendCallback(product, "failed", doc, { stage, error: errorMessage });
 };
 
-// stages 2-7 for one request; each stage only runs once the previous one is saved, stages 3-7 only once the order is placed
+// stages 2-8 for one request; each stage only runs once the previous one is saved, stages 3-8 only once the order is placed
 const runStages = async (product, reqId) => {
   const tag = tagOf(product.productCode, reqId);
   const key = store.keyOf(product, reqId);
@@ -656,7 +721,7 @@ const runStages = async (product, reqId) => {
   const salesOrder = await withRetry("create_sales_order", tag, async () => {
     await load();
     if (doc.opportunityDropStatus === S.DROPPED || doc.quoteCancelStatus === S.CANCELLED) {
-      throw httpError(409, `Opportunity ${doc.opportunityNumber} was dropped, stages 2-7 not run`);
+      throw httpError(409, `Opportunity ${doc.opportunityNumber} was dropped, stages 2-8 not run`);
     }
     if (doc.orderToErpStatus === S.SENT_TO_ERP) return null; // all stages done
     if (doc.approvalStatus === S.APPROVED) return doc.orderHeaderId;
@@ -681,15 +746,16 @@ const runStages = async (product, reqId) => {
     await sendCallback(product, "salesOrder.created", doc);
   }
   if (!doc.orderPlaced && doc.approvalStatus !== S.APPROVED) {
-    logger.info(`opportunity_flow -- ${tag} -- orderHeaderId: ${orderHeaderId} -- order not placed yet, stages 3-7 run once it is placed`);
+    logger.info(`opportunity_flow -- ${tag} -- orderHeaderId: ${orderHeaderId} -- order not placed yet, stages 3-8 run once it is placed`);
     return;
   }
 
   const stages = [
     ["approve_proposal", "approval", () => approveProposal(collection, product, doc, orderHeaderId)],
     ["submit_proposal", "submission", () => submitProposal(collection, product, doc)],
+    ["upload_proposal_document", "proposalAttachment", () => uploadDocument(collection, product, doc, "proposal")],
+    ["upload_signed_document", "attachment", () => uploadDocument(collection, product, doc, "signed")],
     ["po_received", "poReceived", () => receivePo(collection, product, doc)],
-    ["upload_signed_document", "attachment", () => uploadSignedDocument(collection, product, doc)],
     ["order_to_erp", "orderToErp", () => sendOrderToErp(collection, product, doc)],
   ];
   for (const [label, stage, run] of stages) {
@@ -699,7 +765,14 @@ const runStages = async (product, reqId) => {
       await run();
     });
     if (outcome.error) {
-      const rows = stage === "attachment" ? [["PO Document", P.attachmentFileName(product, reqId)]] : undefined;
+      const rows =
+        stage === "attachment"
+          ? [["PO Document", P.attachmentFileName(product, reqId)]]
+          : stage === "proposalAttachment"
+            ? [["Proposal Document", P.attachmentFileName(product, reqId, product.proposalDocument)]]
+            : outcome.error && outcome.error.code === "PO_VALUE_MISMATCH"
+              ? [["PO Value", outcome.error.poValue], ["Sales Order OrderTotal", outcome.error.orderTotal]]
+              : undefined;
       return stageFailed(product, label, tag, outcome, stage, { ...doc, orderHeaderId }, rows);
     }
     if (outcome.skipped) return;
@@ -783,8 +856,8 @@ const settled = async () => {
   while (runs.size) await Promise.all([...runs]);
 };
 
-// order placed: saves the flag (and the signed document source) and starts stages 3-7 once the opportunity exists
-const orderPlaced = async (product, reqId, attachment) => {
+// order placed: saves the flag (and the proposal / signed document sources and PO details) and starts stages 3-8 once the opportunity exists
+const orderPlaced = async (product, reqId, attachment, po, proposalDocument) => {
   const collection = await store.getCollection();
   const key = store.keyOf(product, reqId);
   const time = now();
@@ -794,13 +867,15 @@ const orderPlaced = async (product, reqId, attachment) => {
     if (e.code !== 11000) throw e;
     await collection.updateOne(key, { $set: { orderPlaced: true, orderPlacedDate: time, updatedDate: time } });
   }
-  await documents.saveAttachmentSource(collection, key, attachment);
+  await documents.saveAttachmentSource(collection, key, proposalDocument, "proposal");
+  await documents.saveAttachmentSource(collection, key, attachment, "signed");
+  if (po) await collection.updateOne(key, { $set: { poDetails: po, updatedDate: now() } });
   const doc = await collection.findOne(key);
   if (!doc || !doc.opportunityId) {
-    return { started: false, message: "Order placed saved; stages 3-7 run once the opportunity is created" };
+    return { started: false, message: "Order placed saved; stages 3-8 run once the opportunity is created" };
   }
   startFlow(product, reqId);
-  return { started: true, message: "Order placed saved; stages 3-7 started" };
+  return { started: true, message: "Order placed saved; stages 3-8 started" };
 };
 
 module.exports = {

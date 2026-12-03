@@ -25,7 +25,7 @@ const logBody = (body) => {
 // calls Oracle CRM (Basic auth, credentials from env)
 // Oracle 401/403 -> 502 (our credentials); other 4xx -> 422 (rejected, do not retry); 5xx / network -> 502
 // error.rejected = Oracle answered with a 4xx, i.e. nothing was created
-// path: relative to OPPORTUNITY_BASE_URL, or a full URL (stage 6 attachment, OPPORTUNITY_ATTACHMENT_URL)
+// path: relative to OPPORTUNITY_BASE_URL, or a full URL (stage 5 attachment, OPPORTUNITY_ATTACHMENT_URL)
 // ctx { label, tag }: every request and response / error is logged under that label; credentials are never logged
 const callOracle = async (method, path, payload, ctx = {}) => {
   const { OPPORTUNITY_BASE_URL, OPPORTUNITY_USERNAME, OPPORTUNITY_PASSWORD } = process.env;

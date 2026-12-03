@@ -29,16 +29,19 @@ The service refuses to start if an enabled product is missing a required value.
 | 2 | `POST salesOrders` (Quote "In Progress") | right after stage 1 |
 | 3 | `PATCH salesOrders` Status "Proposal Approved" | `POST /opportunity/order-placed` |
 | 4 | `PATCH opportunities` stage "Proposal submitted" | after 3 |
-| 5 | `PATCH opportunities` stage "PO received" | after 4 |
-| 6 | `POST opportunities/{no}/child/Attachment` (signed PDF) | after 5 |
-| 7 | `PATCH salesOrders` Status "Order To ERP" | after 6 |
+| 5 | `POST opportunities/{no}/child/Attachment` (proposal PDF, Title "Others", `CCD-PR-{reqId}.pdf`) | after 4 |
+| 6 | `POST opportunities/{no}/child/Attachment` (signed PDF, Title "PO Document", `CCD-SO-{reqId}.pdf`) | after 5 |
+| 7 | `PATCH opportunities` stage "PO received" + `PONumber_c`, `PODate_c`, `POValue_c`, `ContractPeriod_c`, `AttachmentType_c` "PO". Only sent when `POValue_c` equals the sales order `OrderTotal` (stage 2) | after 6 |
+| 8 | `PATCH salesOrders` Status "Order To ERP" | after 7 |
 | drop | `PATCH salesOrders` "Cancelled", then `PATCH opportunities` "DROPPED" | `POST /opportunity/drop` |
 
 How failures are handled:
 
 - **Retries.** Every step is retried (`OPPORTUNITY_RETRY_ATTEMPTS`, default 4). After the last attempt, one failure mail goes out and a `failed` callback is sent.
-- **No duplicates.** Each create (opportunity, sales order, attachment) is locked as `IN_PROGRESS` / `UNKNOWN` / `CREATED`. After a timeout or 5xx, the next attempt looks the record up in Oracle before posting again, so nothing is created twice.
-- **One run at a time.** Stages 2–7 of a request run under a MongoDB lease lock, so only one run is active even with several pm2 instances. A trigger that arrives during a run makes that run go once more.
+- **No duplicates.** Each create (opportunity, sales order, each attachment) is locked as `IN_PROGRESS` / `UNKNOWN` / `CREATED`. After a timeout or 5xx, the next attempt looks the record up in Oracle before posting again, so nothing is created twice.
+- **PO value check.** Before stage 7, `POValue_c` is compared with the sales order `OrderTotal` (the stage 2 payload, or Oracle's value when it was not stored). If they differ, stage 7 is not sent, not retried, and a failure mail + `failed` callback go out (`PO_VALUE_MISMATCH`). Correct the quote, then send `/order-placed` again.
+- **Process log.** Every log line of a request (API calls, each Oracle request and response with payload, retries, mails, callbacks, errors) is also stored in MongoDB `opportunity_logs` and returned by `GET /logs/:productCode/:reqId`. Kept `OPPORTUNITY_LOG_RETENTION_DAYS` (default 365) days; `OPPORTUNITY_DB_LOGS=false` turns it off. Failure mails show the link.
+- **One run at a time.** Stages 2–8 of a request run under a MongoDB lease lock, so only one run is active even with several pm2 instances. A trigger that arrives during a run makes that run go once more.
 
 ## API
 
@@ -59,18 +62,20 @@ The base path is `/onesify/opportunity/api/v1/opportunity`. Every call needs the
 - Everything is validated first: a bad request gets a 400 before any Oracle call.
 - `productGroup` must be a key of the product's `prodGroupIds`.
 - `contractYears` (number) can be sent instead of `contractPeriod`.
-- Revenue: `UnitPrice = (ARC + OTC) / quantity`, `TCV = OTC + ARC × years`.
+- Revenue per line: `UnitPrice = ARC + OTC` (line totals for all its links), `TCV = OTC + ARC × years`, `Quantity` always `1` (opportunity and sales order). A line with quantity 0 is not sent.
 
 ### `POST /order-placed` → 202
-`{ "productCode", "reqId", "attachment": { "base64": "<signed PDF>" } }` or `"attachment": { "url": "https://<allowed host>/..." }`
-- Starts stages 3–7. If the opportunity doesn't exist yet, the flag is kept and the stages run once it is created.
-- Sending it again re-runs only what is still missing, for example after stage 6 failed because the document wasn't signed yet.
+`{ "productCode", "reqId", "proposalDocument": { "base64": "<proposal PDF>" }, "attachment": { "base64": "<signed PDF>" }, "po": { "number": "2000", "date": "2026-09-24", "value": 3000 } }`. Either document can be `{ "url": "https://<allowed host>/..." }` instead.
+- Starts stages 3–8. If the opportunity doesn't exist yet, the flag is kept and the stages run once it is created.
+- `proposalDocument` is needed for stage 5 and `attachment` for stage 6. `po.number` and `po.date` (`YYYY-MM-DD`) are needed for stage 7. `po.value` and `po.contractPeriod` are optional: when sent (CCD reads them from its quote: `totalPrice`, `contractPeriod`) they are used as sent, otherwise ARC + OTC of the `/create` lines and the `/create` contract period.
+- Sending it again re-runs only what is still missing, for example after stage 6 failed because the document wasn't signed yet, or stage 7 failed because `po` wasn't sent. Documents already attached are not sent to Oracle again.
 - A URL is only downloaded from hosts listed in `ALLOWED_DOCUMENT_HOSTS`.
 
 ### Other endpoints
 | Call | Purpose |
 |---|---|
 | `GET /:productCode/:reqId` | Ids and status of every step |
+| `GET /logs/:productCode/:reqId[?limit=5000]` | Every log line of the request's opportunity process, oldest first |
 | `POST /retry` `{productCode, reqId}` | Run again whatever is missing (after fixing the cause of a failure mail) |
 | `POST /save` `{productCode, reqId, opportunityId, opportunityNumber, orderHeaderId?, attachmentDocumentId?, retryAttachment?}` | Reconcile ids that exist in Oracle but were not saved |
 | `GET /drop-candidates/:productCode[?includeDropped=true]` | Opportunities older than the product's drop period |

@@ -31,7 +31,7 @@ const dropBlocker = (product, doc) => {
   if ([S.IN_PROGRESS, S.UNKNOWN].includes(doc.salesOrderStatus)) {
     return `sales order creation ${doc.salesOrderStatus === S.UNKNOWN ? "outcome unknown" : "in progress"}, reconcile it first`;
   }
-  if (flowRunning(doc)) return "opportunity flow (stages 2-7) is running";
+  if (flowRunning(doc)) return "opportunity flow (stages 2-8) is running";
   return null;
 };
 

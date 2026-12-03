@@ -9,8 +9,9 @@ const retryDelayMs = () => {
   return Number.isInteger(ms) && ms >= 0 ? ms : 5000;
 };
 
-// a retry cannot help: created in Oracle but not saved (reconcile via /opportunity/save), or more than one match in Oracle
-const NOT_RETRIED = ["OPPORTUNITY_NOT_SAVED", "SALES_ORDER_NOT_SAVED", "ATTACHMENT_NOT_SAVED", "LOOKUP_AMBIGUOUS"];
+// a retry cannot help: created in Oracle but not saved (reconcile via /opportunity/save), more than one match in Oracle,
+// or the PO value differs from the sales order OrderTotal (the quote must be corrected first)
+const NOT_RETRIED = ["OPPORTUNITY_NOT_SAVED", "SALES_ORDER_NOT_SAVED", "ATTACHMENT_NOT_SAVED", "PROPOSAL_ATTACHMENT_NOT_SAVED", "LOOKUP_AMBIGUOUS", "PO_VALUE_MISMATCH"];
 
 // -> { value } on success, { skipped } when blocked by another run / awaiting reconciliation (409), else { error, attempt }
 const withRetry = async (label, tag, fn, attempts = retryAttempts()) => {

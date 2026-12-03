@@ -4,6 +4,8 @@ const flow = require("../services/flow");
 const drop = require("../services/drop");
 const store = require("../services/store");
 const documents = require("../services/documents");
+const P = require("../services/payloadBuilder");
+const requestLog = require("../services/requestLog");
 const { httpError, toReqId, tagOf } = require("../services/util");
 
 // known errors (statusCode) are answered directly; anything else goes to the error handler
@@ -39,13 +41,17 @@ exports.create = async (req, res, next) => {
   }
 };
 
-// POST /opportunity/order-placed  body { productCode, reqId, attachment?: { base64 } | { url } }
-// saves orderPlaced and starts stages 3-7 (after stage 2 when needed); sending it again re-runs what is still missing
+// POST /opportunity/order-placed
+// body { productCode, reqId, proposalDocument?: { base64 } | { url }, attachment?: { base64 } | { url },
+//        po?: { number, date: "YYYY-MM-DD", value?, contractPeriod? } }
+// saves orderPlaced and starts stages 3-8 (after stage 2 when needed); sending it again re-runs what is still missing
 exports.orderPlaced = async (req, res, next) => {
   try {
     const { product, reqId, tag } = target(req.body || {});
+    const proposalDocument = documents.parseAttachment(req.body.proposalDocument, "proposalDocument");
     const attachment = documents.parseAttachment(req.body.attachment);
-    const result = await flow.orderPlaced(product, reqId, attachment);
+    const po = req.body.po === undefined || req.body.po === null ? null : P.parsePoDetails(req.body.po);
+    const result = await flow.orderPlaced(product, reqId, attachment, po, proposalDocument);
     logger.info(`order_placed -- ${tag} -- ${result.message}`);
     return res.status(202).send({ status: "Success", message: result.message, data: { productCode: product.productCode, reqId, started: result.started } });
   } catch (e) {
@@ -54,7 +60,7 @@ exports.orderPlaced = async (req, res, next) => {
 };
 
 // POST /opportunity/retry  body { productCode, reqId }: runs again whatever is missing (stage 1 when no opportunity yet,
-// else stages 2-7) - e.g. after a failure mail once the cause is fixed
+// else stages 2-8) - e.g. after a failure mail once the cause is fixed
 exports.retry = async (req, res, next) => {
   try {
     const { product, reqId, tag } = target(req.body || {});
@@ -63,8 +69,8 @@ exports.retry = async (req, res, next) => {
     if (doc.opportunityId) flow.startFlow(product, reqId);
     else if (doc.request) flow.startCreate(product, reqId);
     else throw httpError(400, `No request data saved for ${tag}; send /opportunity/create`);
-    logger.info(`retry -- ${tag} -- started ${doc.opportunityId ? "stages 2-7" : "stage 1"}`);
-    return res.status(202).send({ status: "Success", message: `Retry started (${doc.opportunityId ? "stages 2-7" : "opportunity creation"})` });
+    logger.info(`retry -- ${tag} -- started ${doc.opportunityId ? "stages 2-8" : "stage 1"}`);
+    return res.status(202).send({ status: "Success", message: `Retry started (${doc.opportunityId ? "stages 2-8" : "opportunity creation"})` });
   } catch (e) {
     sendError(req, res, next, e);
   }
@@ -121,6 +127,19 @@ exports.dropCandidates = async (req, res, next) => {
     const includeDropped = req.query.includeDropped === "true";
     const data = await drop.dropCandidates(product, { includeDropped });
     return res.status(200).send({ status: "Success", data });
+  } catch (e) {
+    sendError(req, res, next, e);
+  }
+};
+
+// GET /opportunity/logs/:productCode/:reqId?limit=5000: every log line of the request's opportunity process, oldest
+// first (API calls, each Oracle request / response with payload, retries, mails, callbacks, errors)
+exports.logs = async (req, res, next) => {
+  try {
+    const { product, reqId } = target(req.params);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 5000, 1), 20000);
+    const lines = await requestLog.list(product.productCode, reqId, { limit });
+    return res.status(200).send({ status: "Success", data: { productCode: product.productCode, reqId, count: lines.length, lines } });
   } catch (e) {
     sendError(req, res, next, e);
   }

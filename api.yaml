@@ -7,8 +7,8 @@ info:
 
     **Flow per request (productCode + reqId)**
     - `POST /opportunity/create` -> stage 1 opportunity (contact + owner), then stage 2 sales order "In Progress".
-    - `POST /opportunity/order-placed` -> stages 3-7: sales order "Proposal Approved", opportunity "Proposal Generated",
-      "PO Received", signed document attached, sales order "Order To ERP".
+    - `POST /opportunity/order-placed` -> stages 3-8: sales order "Proposal Approved", opportunity "Proposal Generated",
+      proposal document attached (Title "Others"), signed document attached, opportunity "PO Received" (PO number / date / value / contract period), sales order "Order To ERP".
 
     Create / order-placed / retry answer **202** straight away; the work runs in the background. Results come back through
     the product's callback URL (events `opportunity.created`, `salesOrder.created`, `flow.completed`, `failed`, `dropped`)
@@ -88,11 +88,11 @@ paths:
   /opportunity/order-placed:
     post:
       tags: [opportunity]
-      summary: Order placed - run stages 3-7
+      summary: Order placed - run stages 3-8
       description: |
-        Saves `orderPlaced` and the signed document, then runs stages 3-7 (after stage 2 when it is still missing).
+        Saves `orderPlaced`, the proposal and signed documents and the PO details, then runs stages 3-8 (after stage 2 when it is still missing).
         If the opportunity does not exist yet, the stages run once it is created. Sending it again resumes from the
-        first missing stage. The signed document must be a PDF (max 15 MB), sent as Base64 or as a URL on a host in
+        first missing stage. Each document must be a PDF (max 15 MB), sent as Base64 or as a URL on a host in
         `ALLOWED_DOCUMENT_HOSTS`.
       requestBody:
         required: true
@@ -107,7 +107,7 @@ paths:
             application/json:
               example:
                 status: Success
-                message: Order placed saved; stages 3-7 started
+                message: Order placed saved; stages 3-8 started
                 data: { productCode: CCD, reqId: "20000", started: true }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
@@ -117,6 +117,40 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+
+  /opportunity/logs/{productCode}/{reqId}:
+    get:
+      tags: [opportunity]
+      summary: Process log of one request
+      description: |
+        Every log line of the request's opportunity process, oldest first: API calls, each Oracle request and response
+        with its payload (Base64 files shown as their length), retries, locks, mails, callbacks and errors.
+      parameters:
+        - $ref: "#/components/parameters/productCode"
+        - name: reqId
+          in: path
+          required: true
+          schema: { type: string, example: "20000" }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 5000, maximum: 20000 }
+          description: Last N lines
+      responses:
+        "200":
+          description: Log lines
+          content:
+            application/json:
+              example:
+                status: Success
+                data:
+                  productCode: CCD
+                  reqId: "20000"
+                  count: 2
+                  lines:
+                    - { at: "2026-12-03T05:00:01.000Z", level: info, message: "po_received -- CCD/20000 -- PO value 2500 matches OrderTotal 2500 (sales order payload sent in stage 2)" }
+                    - { at: "2026-12-03T05:00:02.000Z", level: info, message: "po_received -- CCD/20000 -- Oracle response: HTTP 200 (412 ms) -- body: {...}" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
 
   /opportunity/{productCode}/{reqId}:
     get:
@@ -147,7 +181,7 @@ paths:
     post:
       tags: [reconcile]
       summary: Run again whatever is missing
-      description: Stage 1 when no opportunity exists yet, otherwise stages 2-7. Use after a failure mail once the cause is fixed.
+      description: Stage 1 when no opportunity exists yet, otherwise stages 2-8. Use after a failure mail once the cause is fixed.
       requestBody:
         required: true
         content:
@@ -158,7 +192,7 @@ paths:
           description: Retry started
           content:
             application/json:
-              example: { status: Success, message: "Retry started (stages 2-7)" }
+              example: { status: Success, message: "Retry started (stages 2-8)" }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -335,12 +369,29 @@ components:
         - $ref: "#/components/schemas/Target"
         - type: object
           properties:
-            attachment:
+            proposalDocument:
               type: object
-              description: Signed document (PDF). Send base64 or url, not both.
+              description: Proposal document (PDF), attached in stage 5 with Title "Others". Send base64 or url, not both.
               properties:
                 base64: { type: string, description: Base64 PDF, max 15 MB }
                 url: { type: string, format: uri, description: Download URL on an allowed host }
+            attachment:
+              type: object
+              description: Signed document (PDF), attached in stage 6 with Title "PO Document". Send base64 or url, not both.
+              properties:
+                base64: { type: string, description: Base64 PDF, max 15 MB }
+                url: { type: string, format: uri, description: Download URL on an allowed host }
+            po:
+              type: object
+              description: |
+                PO details for the "PO Received" update (stage 7). Required before stage 7 can run; a later
+                order-placed call can send them if they were missing.
+              required: [number, date]
+              properties:
+                number: { type: string, example: "2000", description: PONumber_c }
+                date: { type: string, format: date, example: "2026-09-24", description: "PODate_c (YYYY-MM-DD)" }
+                value: { type: number, example: 60, description: "POValue_c; defaults to ARC + OTC of the /create lines" }
+                contractPeriod: { type: string, example: "2 Years", description: "ContractPeriod_c; defaults to the /create contract period" }
     SaveRequest:
       allOf:
         - $ref: "#/components/schemas/Target"
@@ -350,6 +401,8 @@ components:
             opportunityId: { type: string, example: "300000987654321" }
             opportunityNumber: { type: string, example: "1234567" }
             orderHeaderId: { type: string, description: Sales order created in Oracle but not saved }
+            proposalAttachmentDocumentId: { type: string, description: Proposal document already attached in Oracle }
+            retryProposalAttachment: { type: boolean, description: Proposal document not attached in Oracle - allow the upload again }
             attachmentDocumentId: { type: string, description: Signed document already attached in Oracle }
             retryAttachment: { type: boolean, description: Not attached in Oracle - allow the upload again }
             KeyContactId: { type: string }
@@ -369,6 +422,8 @@ components:
         approvalStatus: { type: string, nullable: true }
         proposalSubmissionStatus: { type: string, nullable: true }
         poReceivedStatus: { type: string, nullable: true }
+        proposalAttachmentStatus: { type: string, nullable: true }
+        proposalAttachmentDocumentId: { type: string, nullable: true }
         attachmentStatus: { type: string, nullable: true }
         attachmentDocumentId: { type: string, nullable: true }
         orderToErpStatus: { type: string, nullable: true }

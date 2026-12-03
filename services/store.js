@@ -47,9 +47,11 @@ const statusView = (doc) => ({
   orderPlaced: !!doc.orderPlaced,
   approvalStatus: doc.approvalStatus || null,
   proposalSubmissionStatus: doc.proposalSubmissionStatus || null,
-  poReceivedStatus: doc.poReceivedStatus || null,
+  proposalAttachmentStatus: doc.proposalAttachmentStatus || null,
+  proposalAttachmentDocumentId: doc.proposalAttachmentDocumentId || null,
   attachmentStatus: doc.attachmentStatus || null,
   attachmentDocumentId: doc.attachmentDocumentId || null,
+  poReceivedStatus: doc.poReceivedStatus || null,
   orderToErpStatus: doc.orderToErpStatus || null,
   quoteCancelStatus: doc.quoteCancelStatus || null,
   opportunityDropStatus: doc.opportunityDropStatus || null,
@@ -84,7 +86,17 @@ const saveOpportunity = async (collection, key, data) => {
     Object.assign(fields, { orderHeaderId, salesOrderStatus: S.CREATED });
     unset.salesOrderAttemptedDate = "";
   }
-  // stage 6 reconciliation: attachmentDocumentId = attached in Oracle; retryAttachment = not attached, may upload again
+  // stage 5 reconciliation (proposal document): proposalAttachmentDocumentId = attached in Oracle; retryProposalAttachment =
+  // not attached, may upload again
+  const proposalAttachmentDocumentId = clean(data.proposalAttachmentDocumentId);
+  if (proposalAttachmentDocumentId) {
+    Object.assign(fields, { proposalAttachmentDocumentId, proposalAttachmentStatus: S.UPLOADED, proposalAttachmentDate: now() });
+    unset.proposalAttachmentAttemptedDate = "";
+  } else if (data.retryProposalAttachment === true && existing && existing.proposalAttachmentStatus !== S.UPLOADED) {
+    unset.proposalAttachmentStatus = "";
+    unset.proposalAttachmentAttemptedDate = "";
+  }
+  // stage 6 reconciliation (signed document): attachmentDocumentId = attached in Oracle; retryAttachment = not attached, may upload again
   const attachmentDocumentId = clean(data.attachmentDocumentId);
   if (attachmentDocumentId) {
     Object.assign(fields, { attachmentDocumentId, attachmentStatus: S.UPLOADED, attachmentDate: now() });

@@ -43,7 +43,7 @@ const pendingWork = (record) => {
   if (record.opportunityDropStatus === "DROPPED" || record.quoteCancelStatus === "CANCELLED") return null;
   if (!validId(record.opportunityId)) return "no opportunity yet: send the create again from the product";
   if (record.salesOrderStatus !== "CREATED") return "sales order not created";
-  if (record.orderPlaced && record.orderToErpStatus !== "SENT") return "order placed, stages 3-7 not finished";
+  if (record.orderPlaced && record.orderToErpStatus !== "SENT") return "order placed, stages 3-8 not finished";
   return null;
 };
 

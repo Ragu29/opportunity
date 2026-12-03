@@ -15,7 +15,7 @@ const opportunityDropPath = (opportunityNumber) => `${OPPORTUNITY_PATH}/${encode
 const accountTeamPath = (oscPartyNo) =>
   `/crmRestApi/resources/11.13.18.05/accounts/${encodeURIComponent(oscPartyNo)}/child/AccountTeam?onlyData=true&fields=ResourceId,OwnerFlag`;
 
-// stage 6 URL per environment: OPPORTUNITY_ATTACHMENT_URL = {host}/salesApi/resources/11.12.1.0/opportunities
+// stage 5 URL per environment: OPPORTUNITY_ATTACHMENT_URL = {host}/salesApi/resources/11.12.1.0/opportunities
 const attachmentUrl = (opportunityNumber) => {
   const base = clean(process.env.OPPORTUNITY_ATTACHMENT_URL).replace(/\/+$/, "");
   if (!base) {
@@ -92,7 +92,22 @@ const findAttachmentInOracle = async (url, fileName, tag) => {
   return onlyOne("Attachment", matches, fileName);
 };
 
+// OrderTotal of the sales order (Quote In Progress) as Oracle has it; used when this service did not store the payload
+// it created the sales order with (found by lookup / reconciled via /save)
+const getSalesOrderTotal = async (orderHeaderId, tag) => {
+  const data = await callOracle(
+    "get",
+    `${salesOrderPath(orderHeaderId)}?onlyData=true&fields=OrderHeaderId,OrderTotal`,
+    undefined,
+    { label: "get_sales_order_total", tag }
+  );
+  const total = data && data.OrderTotal !== undefined && data.OrderTotal !== null ? Number(data.OrderTotal) : NaN;
+  if (!Number.isFinite(total)) throw httpError(502, `Sales order ${orderHeaderId}: Oracle returned no OrderTotal`);
+  return total;
+};
+
 module.exports = {
+  getSalesOrderTotal,
   OPPORTUNITY_PATH,
   SALES_ORDER_PATH,
   CONTACT_PATH,

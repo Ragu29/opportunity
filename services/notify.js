@@ -24,7 +24,7 @@ const failureText = (product, stage) => {
     orderPlaced: [
       "order placed CRM update",
       "CRM update after Order Placed could not be started",
-      "The order was placed, but the CRM steps (Proposal Approved, proposal submitted, PO received, PO document, Order To ERP) could not be started",
+      "The order was placed, but the CRM steps (Proposal Approved, proposal submitted, proposal document, PO document, PO received, Order To ERP) could not be started",
     ],
     flow: ["opportunity flow", "CRM opportunity flow stopped with an unexpected error", "The CRM opportunity flow stopped with an unexpected error (outside the Oracle calls)"],
     salesOrder: [
@@ -45,17 +45,22 @@ const failureText = (product, stage) => {
     poReceived: [
       "opportunity PO received update",
       "CRM opportunity PO received update failed",
-      `The proposal submission was completed, but the opportunity sales stage could not be updated to PO received (${product.stages.poReceived}) in Oracle CRM`,
+      `The PO document was attached, but the opportunity sales stage / PO details could not be updated to PO received (${product.stages.poReceived}) in Oracle CRM`,
+    ],
+    proposalAttachment: [
+      "proposal document upload",
+      "CRM proposal document upload failed",
+      "The proposal submission was completed, but the proposal document could not be attached to the opportunity in Oracle CRM",
     ],
     attachment: [
       "PO document upload",
       "CRM PO document (signed document) upload failed",
-      "The opportunity was updated to PO received, but the PO document (signed document) could not be attached to the opportunity in Oracle CRM",
+      "The proposal document was attached, but the PO document (signed document) could not be attached to the opportunity in Oracle CRM",
     ],
     orderToErp: [
       "sales order Order To ERP update",
       `CRM sales order status update (${P.ORDER_TO_ERP_STATUS}) failed`,
-      `The PO document was sent to Oracle CRM, but the sales order status could not be updated to ${P.ORDER_TO_ERP_STATUS}`,
+      `The opportunity was updated to PO received, but the sales order status could not be updated to ${P.ORDER_TO_ERP_STATUS}`,
     ],
     quoteCancel: [
       "quote cancel (drop)",
@@ -129,6 +134,7 @@ const sendFailureMail = async (product, doc, errorMessage, attempts, failure = {
       ...(failure.rows || []),
       ["Attempts", attempts],
       ["Error", errorMessage],
+      ["Process Log", `GET ${clean(process.env.BASE_PATH) || "/onesify/opportunity/api/v1"}/opportunity/logs/${product.productCode}/${d.reqId}`],
       ["Failed At", mailTime(new Date())],
     ],
   });
@@ -164,11 +170,12 @@ const sendCreatedMail = async (product, doc) => {
   });
 };
 
-// success mail 2 of 2: stages 3-7 done
+// success mail 2 of 2: stages 3-8 done
 const sendSuccessMail = async (product, doc) => {
   const submitted = doc.proposalSubmissionPayload || {};
   const received = doc.poReceivedPayload || {};
   const attached = doc.attachmentPayload || {};
+  const proposal = doc.proposalAttachmentPayload || {};
   await sendStatusMail(product, {
     subject: `${product.mail.subjectPrefix} opportunity creation successful - PO document sent (${envLabel()}) - ${doc.reqId}`,
     color: "#2e7d32",
@@ -184,7 +191,12 @@ const sendSuccessMail = async (product, doc) => {
       ["Proposal Submitted Stage ID", submitted.SalesStageId || product.stages.proposalSubmitted],
       ["Proposal Submission Date", submitted.XXSF_ProposalSubmissionDate_c || "N/A"],
       ["PO Received Stage ID", received.SalesStageId || product.stages.poReceived],
-      ["PO Received Date", received.EffectiveDate || "N/A"],
+      ["PO Number", received.PONumber_c || "N/A"],
+      ["PO Date", received.PODate_c || "N/A"],
+      ["PO Value", received.POValue_c || "N/A"],
+      ["Contract Period", received.ContractPeriod_c || "N/A"],
+      ["Proposal Document Sent", proposal.FileName ? `${proposal.FileName} (${proposal.Title})` : "N/A"],
+      ["Proposal Attached Document ID", doc.proposalAttachmentDocumentId || "N/A"],
       ["PO Document Sent", attached.FileName ? `${attached.FileName} (${attached.Title})` : "N/A"],
       ["PO Document Size", doc.attachmentFileSize ? `${Math.round(doc.attachmentFileSize / 1024)} KB` : "N/A"],
       ["Attached Document ID", doc.attachmentDocumentId || "N/A"],

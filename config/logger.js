@@ -26,4 +26,9 @@ const logTransports = [
 ];
 if (process.env.NODE_ENV === "dev") logTransports.push(new transports.Console());
 
-module.exports = createLogger({ format: logFormat, transports: logTransports });
+const logger = createLogger({ format: logFormat, transports: logTransports });
+// every line of an opportunity process (tag PRODUCT/reqId) is also kept per request in MongoDB (services/requestLog.js)
+const { RequestLogTransport } = require("../services/requestLog");
+logger.add(new RequestLogTransport({ level: "info" }));
+
+module.exports = logger;

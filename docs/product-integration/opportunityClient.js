@@ -24,8 +24,18 @@ const productCode = () => process.env.OPPORTUNITY_PRODUCT_CODE;
 exports.create = (request) => client().post("/create", { productCode: productCode(), ...request }).then((r) => r.data);
 
 // attachment = { base64 } (signed PDF) or { url } (host must be in the service's ALLOWED_DOCUMENT_HOSTS)
-exports.orderPlaced = (reqId, attachment) =>
-  client().post("/order-placed", { productCode: productCode(), reqId: String(reqId), ...(attachment ? { attachment } : {}) }).then((r) => r.data);
+// po = { number, date: "YYYY-MM-DD", value? } for the "PO received" update (value defaults to ARC + OTC of the request)
+// proposalDocument = { base64 } or { url } (proposal PDF, attached with Title "Others")
+exports.orderPlaced = (reqId, attachment, po, proposalDocument) =>
+  client()
+    .post("/order-placed", {
+      productCode: productCode(),
+      reqId: String(reqId),
+      ...(proposalDocument ? { proposalDocument } : {}),
+      ...(attachment ? { attachment } : {}),
+      ...(po ? { po } : {}),
+    })
+    .then((r) => r.data);
 
 exports.status = (reqId) => client().get(`/${productCode()}/${encodeURIComponent(reqId)}`).then((r) => r.data);
 
